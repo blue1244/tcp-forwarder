@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 #
 # TCP 端口转发一键安装脚本
-# 默认监听本机 TCP 666 端口，将连接转发到用户输入的目标域名/IP:端口。
+# 每次运行创建一个独立转发：本机监听端口 -> 目标域名/IP:端口。
+# 支持在同一台机器上运行多次；每个监听端口生成一个独立的 systemd 服务。
+# 用法：
+#   bash tcp-forwarder.sh                       # 交互输入（本机端口默认 666）
+#   bash tcp-forwarder.sh 666 08100901.xyz 443  # 依次为：本机端口 目标域名/IP 目标端口
 # 支持常见使用 systemd 的 Linux 发行版。
 #
 set -Eeuo pipefail
 
-LISTEN_PORT=666
-SERVICE_NAME="tcp-forwarder"
-SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+LISTEN_PORT=""
+TARGET_HOST=""
+TARGET_PORT=""
+SERVICE_NAME=""
+SERVICE_FILE=""
 
 info() { printf '\033[1;34m[信息]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[成功]\033[0m %s\n' "$*"; }
@@ -62,27 +68,48 @@ valid_host() {
     return 0
 }
 
-read -r -p "请输入目标域名或 IP（例如 08100901.xyz）： " TARGET_HOST
+# 可选参数：$1 本机监听端口，$2 目标域名/IP，$3 目标端口。
+LISTEN_PORT="${1:-}"
+TARGET_HOST="${2:-}"
+TARGET_PORT="${3:-}"
+
+if [[ -z "$LISTEN_PORT" ]]; then
+    read -r -p "请输入本机监听端口（默认 666，直接回车使用 666）： " LISTEN_PORT
+fi
+LISTEN_PORT="${LISTEN_PORT//[[:space:]]/}"
+LISTEN_PORT="${LISTEN_PORT:-666}"
+[[ "$LISTEN_PORT" =~ ^[0-9]{1,5}$ ]] || fail "本机监听端口必须是 1 到 65535 之间的数字。"
+(( LISTEN_PORT >= 1 && LISTEN_PORT <= 65535 )) || fail "本机监听端口范围必须是 1 到 65535。"
+
+SERVICE_NAME="tcp-forwarder-${LISTEN_PORT}"
+SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+
+if [[ -z "$TARGET_HOST" ]]; then
+    read -r -p "请输入目标域名或 IP（例如 08100901.xyz）： " TARGET_HOST
+fi
 TARGET_HOST="${TARGET_HOST//[[:space:]]/}"
 [[ -n "$TARGET_HOST" ]] || fail "目标域名/IP 不能为空。"
 valid_host "$TARGET_HOST" || fail "域名/IP 格式不正确。请只输入域名或 IPv4，不要输入 http://、https:// 或路径。"
 
-read -r -p "请输入目标端口（例如 443）： " TARGET_PORT
-[[ "$TARGET_PORT" =~ ^[0-9]{1,5}$ ]] || fail "端口必须是 1 到 65535 之间的数字。"
-(( TARGET_PORT >= 1 && TARGET_PORT <= 65535 )) || fail "端口范围必须是 1 到 65535。"
+if [[ -z "$TARGET_PORT" ]]; then
+    read -r -p "请输入目标端口（例如 443）： " TARGET_PORT
+fi
+TARGET_PORT="${TARGET_PORT//[[:space:]]/}"
+[[ "$TARGET_PORT" =~ ^[0-9]{1,5}$ ]] || fail "目标端口必须是 1 到 65535 之间的数字。"
+(( TARGET_PORT >= 1 && TARGET_PORT <= 65535 )) || fail "目标端口范围必须是 1 到 65535。"
 
-install_socat
-
-# 检查本机 666 端口是否已被其他程序占用。
+# 检查本机监听端口是否已被其他程序占用。
 if command -v ss >/dev/null 2>&1; then
     if ss -lntH "( sport = :${LISTEN_PORT} )" | grep -q .; then
-        fail "本机 TCP ${LISTEN_PORT} 端口已被占用。请先释放端口，或修改脚本中的 LISTEN_PORT。"
+        fail "本机 TCP ${LISTEN_PORT} 端口已被占用。请先停止占用该端口的程序（可用 ss -lntp 查看），或换一个本机端口。"
     fi
 elif command -v netstat >/dev/null 2>&1; then
     if netstat -lnt 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${LISTEN_PORT}$"; then
-        fail "本机 TCP ${LISTEN_PORT} 端口已被占用。请先释放端口，或修改脚本中的 LISTEN_PORT。"
+        fail "本机 TCP ${LISTEN_PORT} 端口已被占用。请先停止占用该端口的程序（可用 netstat -lntp 查看），或换一个本机端口。"
     fi
 fi
+
+install_socat
 
 # 生成 systemd 服务。目标字段已做严格字符校验，避免写入任意命令。
 cat > "$SERVICE_FILE" <<EOF
@@ -116,6 +143,7 @@ fi
 
 printf '\n'
 printf '%s\n' "================ 配置完成 ================"
+printf '服务名称：%s\n' "$SERVICE_NAME"
 printf '监听地址：本机所有 IPv4/IPv6 接口的 TCP %s 端口（由 socat 默认监听行为决定）\n' "$LISTEN_PORT"
 printf '转发目标：%s:%s\n' "$TARGET_HOST" "$TARGET_PORT"
 printf '开机自启：已启用\n'
@@ -125,4 +153,6 @@ printf '查看状态： systemctl status %s\n' "$SERVICE_NAME"
 printf '查看日志： journalctl -u %s -f\n' "$SERVICE_NAME"
 printf '重启服务： systemctl restart %s\n' "$SERVICE_NAME"
 printf '停止服务： systemctl stop %s\n' "$SERVICE_NAME"
+printf '\n'
+printf '%s\n' "提示：再次运行本脚本并换一个本机端口，可添加更多转发。"
 printf '\n'
